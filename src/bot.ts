@@ -25,6 +25,90 @@ console.info = (...args: any[]) => {
   originalConsoleInfo.apply(console, args);
 };
 
+// WhatsApp "sound stickers" (stickers with audio) arrive in a new top-level
+// Message field (134 / audioStickerMessage) that the WAProto bundled with
+// Baileys 7.0.0-rc13 doesn't know about. proto.Message.decode silently drops
+// unknown fields, so these messages decode to an empty message and slip past
+// sticker-spam detection. Wrap the decoder to recover the embedded sticker
+// from field 134 and expose it as a normal stickerMessage, so the rest of the
+// pipeline (checkStickerSpam) sees an ordinary sticker. The scan only runs for
+// otherwise-empty messages, so normal decoding is unaffected.
+const protoAny = proto as any;
+const originalMessageDecode = protoAny.Message.decode;
+function readVarint(buf: Uint8Array, pos: number): { value: number; next: number } {
+  let result = 0;
+  let shift = 0;
+  let p = pos;
+  while (p < buf.length) {
+    const b = buf[p++];
+    result += (b & 0x7f) * Math.pow(2, shift);
+    shift += 7;
+    if ((b & 0x80) === 0) break;
+  }
+  return { value: result, next: p };
+}
+function extractSoundSticker(buf: Uint8Array, start: number, end: number): any {
+  try {
+    let pos = start;
+    while (pos < end) {
+      const tag = readVarint(buf, pos);
+      pos = tag.next;
+      const fieldNum = tag.value >>> 3;
+      const wire = tag.value & 7;
+      if (wire === 2) {
+        const len = readVarint(buf, pos);
+        pos = len.next;
+        const fstart = pos;
+        const fend = pos + len.value;
+        if (fieldNum === 134) {
+          const fp = protoAny.Message.FutureProofMessage.decode(buf.subarray(fstart, fend));
+          const sticker = fp && fp.message && fp.message.stickerMessage;
+          if (sticker) return sticker;
+        }
+        pos = fend;
+      } else if (wire === 0) {
+        pos = readVarint(buf, pos).next;
+      } else if (wire === 1) {
+        pos += 8;
+      } else if (wire === 5) {
+        pos += 4;
+      } else {
+        return null;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+function isEmptyDecodedMessage(d: any): boolean {
+  if (!d) return false;
+  const keys = Object.keys(d).filter(
+    (k) => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage'
+  );
+  return keys.length === 0;
+}
+protoAny.Message.decode = function (r: any, l?: number, e?: number) {
+  let buf: Uint8Array | null = null;
+  let start = 0;
+  let end = 0;
+  if (r && typeof r === 'object' && typeof r.pos === 'number' && r.buf) {
+    buf = r.buf;
+    start = r.pos;
+    end = l === undefined ? r.len : r.pos + l;
+  } else if (r instanceof Uint8Array) {
+    buf = r;
+    start = 0;
+    end = r.length;
+  }
+  const decoded = originalMessageDecode.call(this, r, l, e);
+  if (buf && decoded && !decoded.stickerMessage && isEmptyDecodedMessage(decoded)) {
+    const sticker = extractSoundSticker(buf, start, end);
+    if (sticker) decoded.stickerMessage = sticker;
+  }
+  return decoded;
+};
+
 // Initialize the pino logger for Baileys.
 // Changing log level to 'warn' to hide verbose protocol frames and decrypt retries, 
 // leaving only critical connection statuses and warnings.
